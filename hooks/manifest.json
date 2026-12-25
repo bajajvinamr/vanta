@@ -65,6 +65,14 @@
       "purpose": "Hard-block + advisory on destructive git/sql/rm commands"
     },
     {
+      "event": "PreToolUse",
+      "matcher": "Bash",
+      "file": "foreground-wait-guard.js",
+      "runtime": "node",
+      "timeout": 3,
+      "purpose": "Reject foreground sleep >= 60s and until/while polling; names run_in_background and Monitor"
+    },
+    {
       "event": "PostToolUse",
       "matcher": "Bash",
       "file": "test-failure-advisor.js",
