@@ -272,72 +272,33 @@ function scanGit({ cwd, lookbackTs, consumed, max }) {
       { stdio: ['ignore', 'pipe', 'ignore'], timeout: 1000 });
   } catch { return []; }
 
-  // Council R2 P2 (Codex single, Gemini agreed) — in-band record
-  // separators (\x1f, \x1e) embedded in `--pretty=format` are not
-  // delimiter-safe: a real commit body containing a literal 0x1f or
-  // 0x1e byte (rare but possible from imported/automated repos)
-  // mis-splits the stream and silently drops/corrupts records.
-  // Two-pass approach: enumerate hashes via `git log --format=%H`
-  // (one byte field per line, no embedded delimiter risk), then fetch
-  // subject + body per commit via `git show`. Slower than a single
-  // log call but byte-safe.
-  let hashRaw = '';
+  // One `git log` call for every commit in the window. A `git show` per hash
+  // cost one process per commit and pushed the Stop hook past its timeout.
+  // Byte safety (Council R2 P2): fields are NUL-delimited, and git commit
+  // messages cannot contain NUL, so a body cannot mis-split the stream.
+  let raw = '';
   try {
-    hashRaw = child.execFileSync('git',
-      ['-C', cwd, 'log', `--since=${lookbackTs}`, '--no-merges', '--format=%H'],
-      { stdio: ['ignore', 'pipe', 'ignore'], timeout: 5000, maxBuffer: 4 * 1024 * 1024 },
+    raw = child.execFileSync('git',
+      ['-C', cwd, 'log', `--since=${lookbackTs}`, '--no-merges', '-z',
+        '--format=%H%x00%s%x00%b%x00%cI'],
+      { stdio: ['ignore', 'pipe', 'ignore'], timeout: 5000, maxBuffer: 64 * 1024 * 1024 },
     ).toString();
   } catch { return []; }
-  const hashes = hashRaw.split('\n').map(s => s.trim()).filter(Boolean);
+  const fields = raw.split('\0');
 
   const out = [];
-  for (const hash of hashes) {
-    if (out.length >= max) break;
+  for (let i = 0; i + 3 < fields.length && out.length < max; i += 4) {
+    const [hash, subject, body, ts] = fields.slice(i, i + 4);
     if (consumed.has('git|' + hash)) continue;
-    let subjStr = '';
-    let body = '';
-    try {
-      // %s%n%n%b: subject, blank line, body. We split on the first \n\n
-      // pair to recover the two-part structure. No in-band separators.
-      const showRaw = child.execFileSync('git',
-        ['-C', cwd, 'show', '--no-patch', '--format=%s%n%n%b', hash],
-        { stdio: ['ignore', 'pipe', 'ignore'], timeout: 2000, maxBuffer: 4 * 1024 * 1024 },
-      ).toString();
-      const idx = showRaw.indexOf('\n\n');
-      if (idx >= 0) {
-        subjStr = showRaw.slice(0, idx).trim();
-        body = showRaw.slice(idx + 2).trim();
-      } else {
-        subjStr = showRaw.trim();
-      }
-    } catch { continue; }
-    if (!subjStr) continue;
+    const subjStr = subject.trim();
     if (!ALLOWED_COMMIT_TYPES.test(subjStr)) continue;
-    const evidence = _stripCouncilProse(body || '').slice(0, 500);
     out.push({
       source: 'git',
       ref: hash,
-      ts: '',  // populated below
+      ts,
       candidate: subjStr.slice(0, 200),
-      evidence,
+      evidence: _stripCouncilProse(body.trim()).slice(0, 500),
     });
-  }
-  // Fill in committer-iso timestamps in a single batch call.
-  if (out.length > 0) {
-    try {
-      const args = ['-C', cwd, 'log', '--no-walk',
-        '--pretty=format:%H%x1f%cI', ...out.map(o => o.ref)];
-      const r = child.execFileSync('git', args,
-        { stdio: ['ignore', 'pipe', 'ignore'], timeout: 5000 }).toString();
-      const tsMap = new Map();
-      for (const line of r.split('\n')) {
-        const [h, t] = line.split('\x1f');
-        if (h && t) tsMap.set(h, t);
-      }
-      for (const o of out) o.ts = tsMap.get(o.ref) || new Date().toISOString();
-    } catch {
-      for (const o of out) o.ts = new Date().toISOString();
-    }
   }
   return out;
 }

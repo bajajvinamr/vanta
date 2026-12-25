@@ -175,6 +175,27 @@ test('6. git source: uses git -C "$cwd" — succeeds when process cwd != repo', 
   assert.equal(gits[0].candidate, 'feat: add feature x');
 });
 
+test('6b. git source: one git log for many commits, no per-commit git show', () => {
+  _reset();
+  const repo = _initGitRepo(REPO_TMP, 'testproj-6b');
+  _gitCommit(repo, 'chore: skipped type');
+  _gitCommit(repo, 'feat: first\n\nbody with \x1f and \x1e separator bytes');
+  _gitCommit(repo, 'fix: second');
+  const ext = _loadExtract();
+  const real = child.execFileSync;
+  const calls = [];
+  child.execFileSync = (cmd, args, opts) => { calls.push(args); return real(cmd, args, opts); };
+  let gits;
+  try {
+    gits = ext.scanGit({ cwd: repo, lookbackTs: new Date(Date.now() - 864e5).toISOString(),
+      consumed: new Set(), max: 10 });
+  } finally { child.execFileSync = real; }
+  assert.equal(calls.length, 2, 'rev-parse + one log');
+  assert.deepEqual(gits.map(g => g.candidate), ['fix: second', 'feat: first']);
+  assert.equal(gits[1].evidence, 'body with \x1f and \x1e separator bytes');
+  assert.ok(gits.every(g => !Number.isNaN(Date.parse(g.ts))));
+});
+
 test('7. RETRO.md source: parses Lessons/Invariants/Gotchas', () => {
   _reset();
   const repo = _initGitRepo(REPO_TMP, 'testproj-7');
